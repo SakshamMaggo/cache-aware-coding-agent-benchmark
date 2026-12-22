@@ -2,10 +2,37 @@
 
 [![benchmark checks](https://github.com/SakshamMaggo/cache-aware-coding-agent-benchmark/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/SakshamMaggo/cache-aware-coding-agent-benchmark/actions/workflows/tests.yml)
 
-**When does grouping code-repair requests save inference work?** CACAB varies
-where shared context appears, which request runs next and how much prefix
-state a cache can retain. It checks repairs with pytest and measures prefill
-(the work a model does to process input before decoding) separately.
+**Under what workload, context and cache-capacity conditions can coding-agent
+inference be optimized without compromising correctness, behavioral
+reliability or oversight?**
+
+CACAB separates the work a cache might save, what actually runs on a CPU
+or server, and whether a proposed repair satisfies independent checks.
+Oversight is a research question. The paired pilot measures narrow output
+and grading properties of a one-shot coding task.
+
+[Research brief](docs/research_brief.md) · [Paired pilot](docs/paired_results.md) ·
+[Protocol](docs/paired_audit.md) · [Comparative audit](docs/deepeval_audit.md) ·
+[Run on macOS](docs/mac_integration.md) · [Validation](docs/validation.md) ·
+[Changes](CHANGELOG.md)
+
+## Inspect paired repair results
+
+From the repository root with Python 3.11 or 3.12, inspect the saved runs.
+These commands check the input and grade linkage without executing candidates.
+
+```bash
+python -m src.audit_report examples/paired/smol
+python -m src.audit_report examples/paired/coder
+```
+
+The pilot holds task content fixed and switches prompt layout. For each
+task, inspect the raw output structure, normalized signature, public pytest
+result and four held-out checks separately. Both layouts use the same
+generation budget. Cache counts in this pilot are simulated. No hosted calls
+were made. [Re-grade in Docker or regenerate on CPU](docs/mac_integration.md#2-verify-saved-model-responses-without-downloading-weights).
+
+## Earlier v2 measurements
 
 ![Simulated reuse as cache capacity changes, alongside paired CPU prefill timings](assets/study.png)
 

@@ -1,7 +1,7 @@
 import time
 
 from src.fixer import generate_rule_based_fix
-from src.model_client import OpenAICompatibleModelClient
+from src.model_client import OpenAICompatibleModelClient, usage_columns
 from src.prompts import digest
 
 
@@ -66,9 +66,7 @@ class ModelServerFixer(BaseFixer):
             "prompt_chars": result.prompt_chars,
             "prompt_sha256": result.prompt_sha256,
             "output_chars": result.output_chars,
-            "server_prompt_tokens": result.prompt_tokens,
-            "server_cached_tokens": result.cached_tokens,
-            "server_completion_tokens": result.completion_tokens,
+            **usage_columns(result),
             "ttft_seconds": result.ttft_seconds,
         }
         return strip_code_fence(result.text)

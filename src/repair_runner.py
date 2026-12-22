@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 from src.agent_backend import pick_fixer
+from src.model_client import usage_columns
 from src.prompts import build_prompt, read_task_text
 from src.test_runner import DEFAULT_TIMEOUT, run_pytest_for_task
 from src.workspace import reset_run_workspace
@@ -67,8 +68,8 @@ def repair_task(
                 "status": result["status"],
                 "test_feedback": feedback,
                 "prompt_sha256": call_info.get("prompt_sha256"),
-                "server_prompt_tokens": call_info.get("server_prompt_tokens"),
-                "server_cached_tokens": call_info.get("server_cached_tokens"),
+                **usage_columns(call_info),
+                "ttft_seconds": call_info.get("ttft_seconds"),
                 "prompt_chars": call_info.get("prompt_chars", ""),
                 "output_chars": call_info.get("output_chars", ""),
             }
@@ -200,6 +201,9 @@ def main() -> None:
                 "max_attempts": result["max_attempts"],
                 "total_fix_call_ms": result["total_fix_call_ms"],
                 "model_latency_seconds": result["last_model_latency_seconds"],
+                # Like model latency, these counts describe only the final call.
+                **usage_columns(result["attempts"][-1]),
+                "ttft_seconds": result["attempts"][-1]["ttft_seconds"],
                 "prompt_chars": result["last_prompt_chars"],
                 "output_chars": result["last_output_chars"],
             }

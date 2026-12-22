@@ -1,7 +1,7 @@
 import csv
 from pathlib import Path
 
-from src.model_client import OpenAICompatibleModelClient
+from src.model_client import OpenAICompatibleModelClient, usage_columns
 
 OUTPUT_PATH = Path("results/streaming_probe.csv")
 
@@ -37,9 +37,7 @@ def run_streaming_probe() -> dict:
         "time_to_first_chunk_seconds": result.ttft_seconds,
         "total_latency_seconds": result.latency_seconds,
         "output_chars": result.output_chars,
-        "server_prompt_tokens": result.prompt_tokens,
-        "server_cached_tokens": result.cached_tokens,
-        "server_completion_tokens": result.completion_tokens,
+        **usage_columns(result),
     }
 
 

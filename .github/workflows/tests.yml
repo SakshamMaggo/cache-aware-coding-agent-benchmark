@@ -18,6 +18,10 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Run harness tests
         run: python -m pytest -q tests
+      - name: Verify positive and public-only controls in isolated containers
+        run: |
+          docker build -t cacab-tests:local - < Dockerfile.tests
+          CACAB_DOCKER_TESTS=1 python -m pytest -q tests/test_paired_audit.py -k real_docker_control
       - name: Run CPU benchmark without API keys
         run: python -m src.run_all
       - name: Check control outcomes and paired experiment artifacts

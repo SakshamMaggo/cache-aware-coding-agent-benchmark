@@ -52,3 +52,19 @@ Docker reduces host exposure. Candidate code and pytest still share a Python
 interpreter inside the container. Deliberately adversarial submissions could
 interfere with grading. Use a separate, disposable machine and an independent
 grader for hostile code or high-stakes evaluation.
+
+## Paired pilot
+
+`src.paired_audit --replay` never accepts a host-process execution option.
+For syntactically valid candidates the public suite and held-out invocation
+use separate fresh containers. The latter mounts only the candidate file and
+passes a trusted driver, function name and JSON input batch. The host checks
+the response marker, list size and finite JSON serialization before comparing
+expected values. Printed data remains untrusted. Python syntax inspection on
+the host uses a bounded response and never imports or invokes the candidate.
+
+The v2 default timeout remains 30 seconds per container. For this pilot the
+reproduction commands specify 90 seconds because the restored VFS-based
+Docker daemon needed more than 30 seconds even for a correct control.
+Container startup and execution both count. A grading run aborts if
+cleanup cannot be confirmed. See [the audit protocol](paired_audit.md).

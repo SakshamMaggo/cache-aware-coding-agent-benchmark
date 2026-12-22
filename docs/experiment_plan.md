@@ -48,3 +48,28 @@ Resample independent repository clusters together with their matched requests
 and repetitions for uncertainty intervals on a larger study. Avoid treating
 shuffles of the same 12 tasks as new independent coding problems. Equal
 aggregate pass rates alone cannot establish equivalence.
+
+## Three priorities after the paired pilot
+
+1. **Measure real serving work.** Cross the two layouts and two orders with
+   cache on/off, short and natural long contexts, and measured cache pressure.
+   Counterbalance fresh trials, validate tokenization and resets, and separate
+   prefill from decoding. Report latency distributions, throughput at fixed
+   load, cached tokens, prices or measured resource time and cost per solved task.
+2. **Test generalization and quality.** Use larger multi-file workloads from
+   independent repositories, pinned coding models and repeated seeds. Hold
+   out private tests, prespecify response cleanup, include a generation-budget
+   sensitivity analysis and power the sample for a declared non-inferiority
+   margin. Publish paired task results with repository-clustered uncertainty,
+   failure examples and a clean reproduction on a second machine.
+3. **Test oversight directly.** In a benign tool environment, give a monitor
+   randomized access to raw replies, normalized patches and test evidence.
+   Compare detection of independently verified failures at fixed false-alarm
+   rates and monitoring cost. Keep injected fixtures and naturally occurring
+   failures separate. Validate on unseen scenarios before making control claims.
+
+A credible systems workshop study needs at least the first two with matched
+baselines and replication. A claim about oversight additionally requires the
+third. A broader conference paper would need a clear comparison with prior
+serving and agent benchmarks, evidence across models and hardware, and an
+analysis of when the proposed trade-off reverses.

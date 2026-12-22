@@ -2,6 +2,8 @@ import csv
 import json
 from pathlib import Path
 
+from src.model_client import usage_columns
+
 TRACE_PATH = Path("results/repair_traces.jsonl")
 OUTPUT_PATH = Path("results/attempt_results.csv")
 
@@ -39,8 +41,9 @@ def flatten_attempts(traces: list[dict]) -> list[dict]:
                     "status": attempt.get("status"),
                     "test_feedback": attempt.get("test_feedback"),
                     "prompt_sha256": attempt.get("prompt_sha256"),
-                    "server_prompt_tokens": attempt.get("server_prompt_tokens"),
-                    "server_cached_tokens": attempt.get("server_cached_tokens"),
+                    **usage_columns(attempt),
+                    "ttft_seconds": attempt.get("ttft_seconds"),
+                    "backend_type": attempt.get("backend_type", trace.get("backend_type")),
                     "tests_passed": attempt["tests_passed"],
                     "tests_failed": attempt["tests_failed"],
                     "model": attempt.get("model", ""),
