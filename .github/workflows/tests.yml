@@ -1,47 +1,38 @@
 name: benchmark checks
 
-on:
-  push:
-  pull_request:
+on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
   run-benchmark-checks:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: check out repo
-        uses: actions/checkout@v4
-
-      - name: set up python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: check model backend config
-        run: python -m src.check_model_backend
-
-      - name: run task evaluator
-        run: python -m src.test_runner
-
-      - name: run rule-based repair baseline
-        run: python -m src.repair_runner --fixer rule
-
-      - name: analyze repair traces
-        run: python -m src.trace_analyzer
-
-      - name: run prompt-layout experiment
-        run: python -m src.experiment_runner
-
-      - name: run backend comparison
-        run: python -m src.backend_compare
-
-      - name: make latest run report
-        run: python -m src.make_report
-
-      - name: run full local pipeline
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Run harness tests
+        run: python -m pytest -q tests
+      - name: Run CPU benchmark without API keys
         run: python -m src.run_all
+      - name: Check control outcomes and paired experiment artifacts
+        run: python -m src.check_pipeline
+
+  kv-correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install pytest==9.0.3 transformers==4.57.6
+      - name: Compare cached and full logits on a tiny random model
+        run: python -m pytest -q tests/test_cpu_prefill.py

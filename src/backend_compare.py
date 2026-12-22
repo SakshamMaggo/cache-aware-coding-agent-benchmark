@@ -1,10 +1,10 @@
 import csv
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pandas as pd
-
 
 CONFIG_PATH = Path("configs/backends.json")
 OUTPUT_PATH = Path("results/backend_comparison.csv")
@@ -18,19 +18,22 @@ def load_backends() -> list[dict]:
 
 
 def run_backend(name: str, max_attempts: int) -> pd.DataFrame:
+    output = Path("results/backends") / name
     cmd = [
-        "python",
+        sys.executable,
         "-m",
         "src.repair_runner",
         "--fixer",
         name,
         "--max-attempts",
         str(max_attempts),
+        "--output-dir",
+        str(output),
     ]
 
     subprocess.run(cmd, check=True)
 
-    df = pd.read_csv("results/repair_results.csv")
+    df = pd.read_csv(output / "repair_results.csv")
     df["backend_run"] = name
     return df
 

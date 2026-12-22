@@ -1,214 +1,107 @@
+"""Matched prompt experiments and serial token-trace replay."""
+
 import argparse
 import csv
 import json
+import random
 import shutil
-import subprocess
+import tempfile
 import time
+import uuid
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
-from src.agent_backend import ModelServerFixer, RuleFixer, read_task_text
-from src.metrics import cacheability_score, count_tokens
-from src.prompts import build_normal_prompt
+from src.agent_backend import pick_fixer
+from src.metrics import load_encoder
+from src.prefix_cache import PrefixCache
+from src.prompts import (
+    build_prompt,
+    digest,
+    read_task_meta,
+    read_task_text,
+    repo_group,
+)
+from src.test_runner import DEFAULT_TIMEOUT, run_pytest_for_task
 from src.workspace import SOURCE_TASKS_DIR
 
-
 CONFIG_PATH = Path("configs/experiments.json")
-OUTPUT_PATH = Path("results/experiment_results.csv")
-RUNS_DIR = Path("runs/experiments")
 
 
 def load_experiments() -> list[dict]:
-    with open(CONFIG_PATH, "r") as f:
-        config = json.load(f)
-
-    return config["experiments"]
-
-
-def get_task_dirs() -> list[Path]:
-    return sorted(
-        path
-        for path in SOURCE_TASKS_DIR.iterdir()
-        if path.is_dir() and path.name.startswith(("task_", "tsk_"))
-    )
+    return json.loads(CONFIG_PATH.read_text())["experiments"]
 
 
 def task_number(task_id: str) -> int:
     return int(task_id.split("_")[-1])
 
 
-def read_task_meta(task_dir: Path) -> dict:
-    meta_path = task_dir / "metadata.json"
-
-    if not meta_path.exists():
-        return {
-            "repo_group": "misc_utils",
-            "bug_type": "unknown",
-            "difficulty": "unknown",
-        }
-
-    with open(meta_path, "r") as f:
-        return json.load(f)
-
-
-def repo_group(task_dir: Path) -> str:
-    meta = read_task_meta(task_dir)
-    return meta.get("repo_group", "misc_utils")
-
-
-def repo_context(group: str) -> str:
-    contexts = {
-        "math_utils": (
-            "Repository context:\n"
-            "This repo has small math helper functions. Bugs are usually simple "
-            "edge cases, off-by-one issues, or wrong arithmetic.\n"
+def get_task_dirs() -> list[Path]:
+    return sorted(
+        (
+            p
+            for p in SOURCE_TASKS_DIR.iterdir()
+            if p.is_dir() and p.name.startswith(("task_", "tsk_"))
         ),
-        "string_utils": (
-            "Repository context:\n"
-            "This repo has small string helpers. Bugs usually involve whitespace, "
-            "case handling, normalization, or basic parsing.\n"
-        ),
-        "list_utils": (
-            "Repository context:\n"
-            "This repo has list and collection helpers. Bugs usually involve empty "
-            "inputs, negative values, or aggregation logic.\n"
-        ),
-        "file_utils": (
-            "Repository context:\n"
-            "This repo has file and path helpers. Bugs usually involve extension "
-            "checks, path handling, or simple filtering.\n"
-        ),
-        "dict_utils": (
-            "Repository context:\n"
-            "This repo has dictionary helpers. Bugs usually involve merge logic, "
-            "mutation, defaults, or count updates.\n"
-        ),
-        "misc_utils": (
-            "Repository context:\n"
-            "This repo has small Python utility functions with deterministic tests.\n"
-        ),
-    }
-
-    return contexts.get(group, contexts["misc_utils"])
+        key=lambda p: task_number(p.name),
+    )
 
 
-def make_run_workspace(experiment_name: str) -> Path:
-    run_dir = RUNS_DIR / experiment_name
-
-    if run_dir.exists():
-        shutil.rmtree(run_dir)
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    for task_dir in get_task_dirs():
-        shutil.copytree(task_dir, run_dir / task_dir.name)
-
-    return run_dir
-
-
-def order_tasks(task_dirs: list[Path], order_mode: str) -> list[Path]:
-    if order_mode == "original":
-        mixed_order = [1, 3, 5, 7, 2, 4, 6, 8]
-        rank = {task_num: i for i, task_num in enumerate(mixed_order)}
-
-        return sorted(
-            task_dirs,
-            key=lambda path: rank.get(task_number(path.name), 999),
-        )
-
+def order_tasks(task_dirs: list[Path], order_mode: str, seed: int | None = None) -> list[Path]:
+    ordered = sorted(task_dirs, key=lambda p: task_number(p.name))
+    if seed is not None:
+        random.Random(seed).shuffle(ordered)
     if order_mode == "grouped":
-        return sorted(
-            task_dirs,
-            key=lambda path: (repo_group(path), task_number(path.name)),
-        )
-
+        # Stable sort keeps the same within-repository permutation in both arms.
+        return sorted(ordered, key=repo_group)
+    if order_mode == "original":
+        if seed is None:
+            # Preserve the original mixed schedule, including newer tasks.
+            rank = {n: i for i, n in enumerate([1, 3, 5, 7, 2, 4, 6, 8])}
+            ordered.sort(key=lambda p: rank.get(task_number(p.name), len(rank)))
+        return ordered
     raise ValueError(f"Unknown order mode: {order_mode}")
 
 
-def build_cache_prompt(task_dir: Path) -> str:
-    task_text = read_task_text(task_dir)
-    buggy_code = (task_dir / "buggy_code.py").read_text()
-    group = repo_group(task_dir)
+def evaluate(task: Path, prompt: str, fixer, isolation: str, timeout_seconds: float) -> dict:
+    # The source tree must never receive a proposed patch.
+    with tempfile.TemporaryDirectory() as tmp:
+        work = shutil.copytree(task, Path(tmp) / task.name)
+        code = work / "buggy_code.py"
+        before = run_pytest_for_task(work, timeout_seconds, isolation=isolation)
+        if before["status"] != "failed":
+            raise RuntimeError(f"Expected failing tests for {task.name}, got {before['status']}")
+        original = code.read_text()
+        description = read_task_text(task)
+        start = time.perf_counter()
+        fixed = fixer.fix(
+            task_id=task.name, task_text=description, buggy_code=original, prompt=prompt
+        )
+        elapsed = time.perf_counter() - start
+        code.write_text(fixed)
+        after = run_pytest_for_task(work, timeout_seconds, isolation=isolation)
 
-    return (
-        "Fix the Python function below.\n"
-        "Keep the fix small and do not rewrite unrelated code.\n\n"
-        "Output format:\n"
-        "- Bug summary\n"
-        "- Fixed code\n\n"
-        f"{repo_context(group)}\n"
-        "Task-specific section:\n"
-        f"Task ID: {task_dir.name}\n"
-        f"Repository group: {group}\n"
-        "Language: python\n\n"
-        f"Problem:\n{task_text}\n\n"
-        f"Buggy code:\n{buggy_code}\n"
-    )
-
-
-def build_cache_prompt_no_repo(task_dir: Path) -> str:
-    task_text = read_task_text(task_dir)
-    buggy_code = (task_dir / "buggy_code.py").read_text()
-    group = repo_group(task_dir)
-
-    return (
-        "Fix the Python function below.\n"
-        "Keep the fix small and do not rewrite unrelated code.\n\n"
-        "Output format:\n"
-        "- Bug summary\n"
-        "- Fixed code\n\n"
-        "Task-specific section:\n"
-        f"Task ID: {task_dir.name}\n"
-        f"Repository group: {group}\n"
-        "Language: python\n\n"
-        f"Problem:\n{task_text}\n\n"
-        f"Buggy code:\n{buggy_code}\n"
-    )
-
-
-def build_prompt(task_dir: Path, prompt_mode: str) -> str:
-    task_text = read_task_text(task_dir)
-    buggy_code = (task_dir / "buggy_code.py").read_text()
-    group = repo_group(task_dir)
-
-    task = {
-        "task_id": task_dir.name,
-        "repo": group,
-        "language": "python",
-        "description": task_text,
-        "buggy_code": buggy_code,
+    call = fixer.last_call
+    return {
+        "fixer": fixer.name,
+        "model": call.get("model"),
+        "backend_type": call.get("backend_type"),
+        "isolation": isolation,
+        "before_passed": before["passed"],
+        "after_passed": after["passed"],
+        "test_status": after["status"],
+        "fix_call_ms": round(elapsed * 1000, 4),
+        "model_latency_seconds": call.get("latency_seconds") if call.get("backend_type") else None,
+        "ttft_seconds": call.get("ttft_seconds"),
+        "server_prompt_tokens": call.get("server_prompt_tokens"),
+        "server_cached_tokens": call.get("server_cached_tokens"),
+        "server_completion_tokens": call.get("server_completion_tokens"),
+        "model_prompt_chars": call.get("prompt_chars"),
+        "model_prompt_sha256": call.get("prompt_sha256"),
+        "model_output_chars": call.get("output_chars") if call.get("backend_type") else None,
+        "output_chars": len(fixed),
+        "patch_sha256": digest(fixed),
     }
-
-    if prompt_mode == "normal":
-        return build_normal_prompt(task)
-
-    if prompt_mode == "cache_aware":
-        return build_cache_prompt(task_dir)
-
-    if prompt_mode == "cache_no_repo":
-        return build_cache_prompt_no_repo(task_dir)
-
-    raise ValueError(f"Unknown prompt mode: {prompt_mode}")
-
-
-def pick_fixer(name: str):
-    if name == "rule":
-        return RuleFixer()
-
-    if name == "model":
-        return ModelServerFixer()
-
-    raise ValueError(f"Unknown fixer: {name}")
-
-
-def run_pytest(task_dir: Path) -> bool:
-    result = subprocess.run(
-        ["pytest", "-q"],
-        cwd=task_dir,
-        capture_output=True,
-        text=True,
-    )
-
-    return result.returncode == 0
 
 
 def run_one_experiment(
@@ -217,123 +110,179 @@ def run_one_experiment(
     order_mode: str,
     fixer_name: str,
     max_tasks: int | None,
+    *,
+    tokenizer: str = "byte",
+    encode: Callable | None = None,
+    block_size: int = 16,
+    capacity_blocks: int = 128,
+    context_profile: str = "short",
+    repetition: int = 1,
+    seed: int | None = None,
+    stream: bool = False,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+    isolation: str | None = None,
+    run_id: str = "",
+    sweep: dict[int, list[list[int]]] | None = None,
 ) -> list[dict]:
-    run_dir = make_run_workspace(experiment_name)
-    fixer = pick_fixer(fixer_name)
-
-    task_dirs = sorted(
-        path
-        for path in run_dir.iterdir()
-        if path.is_dir() and path.name.startswith(("task_", "tsk_"))
-    )
-    task_dirs = order_tasks(task_dirs, order_mode)
-
-    if max_tasks is not None:
-        task_dirs = task_dirs[:max_tasks]
-
+    if max_tasks is not None and max_tasks < 1:
+        raise ValueError("max_tasks must be positive")
+    # Select *before* scheduling, even for a partial run.
+    tasks = order_tasks(get_task_dirs()[:max_tasks], order_mode, seed)
+    encode = encode or load_encoder(tokenizer)
+    cache = PrefixCache(block_size, capacity_blocks)
+    fixer = None if fixer_name == "replay" else pick_fixer(fixer_name, stream=stream)
+    isolation = isolation or ("docker" if fixer_name == "model" else "process")
     rows = []
-    previous_prompts = []
-
-    for position, task_dir in enumerate(task_dirs, start=1):
-        code_path = task_dir / "buggy_code.py"
-        task_text = read_task_text(task_dir)
-        before_code = code_path.read_text()
-        meta = read_task_meta(task_dir)
-
-        prompt = build_prompt(task_dir, prompt_mode)
-        prompt_tokens = count_tokens(prompt)
-
-        best_prefix_reuse = cacheability_score(prompt, previous_prompts)
-        recent_prefix_reuse = cacheability_score(prompt, previous_prompts[-1:])
-
-        before_passed = run_pytest(task_dir)
-
-        start = time.perf_counter()
-        fixed_code = fixer.fix(
-            task_id=task_dir.name,
-            task_text=task_text,
-            buggy_code=before_code,
-        )
-        fix_time = time.perf_counter() - start
-
-        call_info = getattr(fixer, "last_call", {})
-
-        code_path.write_text(fixed_code)
-        after_passed = run_pytest(task_dir)
-
-        rows.append(
-            {
-                "experiment": experiment_name,
-                "task_id": task_dir.name,
-                "repo_group": meta.get("repo_group", "misc_utils"),
-                "bug_type": meta.get("bug_type", "unknown"),
-                "difficulty": meta.get("difficulty", "unknown"),
-                "position": position,
-                "prompt_mode": prompt_mode,
-                "order_mode": order_mode,
-                "fixer": fixer.name,
-                "model": call_info.get("model", ""),
-                "before_passed": before_passed,
-                "after_passed": after_passed,
-                "prompt_tokens": prompt_tokens,
-                "best_prefix_reuse": best_prefix_reuse,
-                "recent_prefix_reuse": recent_prefix_reuse,
-                "fix_call_ms": round(fix_time * 1000, 4),
-                "model_latency_seconds": call_info.get("latency_seconds", ""),
-                "model_prompt_chars": call_info.get("prompt_chars", ""),
-                "model_output_chars": call_info.get("output_chars", ""),
-                "output_chars": len(fixed_code),
-            }
-        )
-
-        previous_prompts.append(prompt)
-
+    for position, task in enumerate(tasks, start=1):
+        meta = read_task_meta(task)
+        prompt = build_prompt(task, prompt_mode, context_profile)
+        ids = encode(prompt)
+        if sweep is not None:
+            sweep.setdefault(repetition, []).append(ids)
+        row = {
+            "run_id": run_id,
+            "experiment": experiment_name,
+            "repetition": repetition,
+            "seed": seed,
+            "position": position,
+            "task_id": task.name,
+            "repo_group": repo_group(task),
+            "bug_type": meta.get("bug_type", "unknown"),
+            "difficulty": meta.get("difficulty", "unknown"),
+            "prompt_mode": prompt_mode,
+            "order_mode": order_mode,
+            "context_profile": context_profile,
+            "tokenizer": tokenizer,
+            "block_size": block_size,
+            "capacity_blocks": capacity_blocks,
+            "prompt_chars": len(prompt),
+            "prompt_sha256": digest(prompt),
+            "input_ids_sha256": digest(json.dumps(ids, separators=(",", ":"))),
+            "prompt_tokens": len(ids),
+            **cache.observe(ids),
+        }
+        if fixer is not None:
+            row.update(evaluate(task, prompt, fixer, isolation, timeout_seconds))
+        rows.append(row)
     return rows
 
 
+def capacity_sweep(rows: list[dict], traces: dict[int, list], capacities: list[int]) -> list[dict]:
+    """Replay saved token IDs. Each repetition begins cold even for large caches."""
+    first = rows[0]
+    total = sum(row["prompt_tokens"] for row in rows)
+    summary = []
+    for capacity in sorted(set(capacities)):
+        hits = evictions = 0
+        for trace in traces.values():
+            cache = PrefixCache(first["block_size"], capacity)
+            for ids in trace:
+                result = cache.observe(ids)
+                hits += result["simulated_cached_tokens"]
+                evictions += result["simulated_evictions"]
+        summary.append(
+            {
+                **{
+                    k: first[k]
+                    for k in ("run_id", "experiment", "tokenizer", "context_profile", "block_size")
+                },
+                "capacity_blocks": capacity,
+                "requests": len(rows),
+                "prompt_tokens": total,
+                "simulated_cached_tokens": hits,
+                "simulated_hit_rate": hits / total,
+                "simulated_evictions": evictions,
+            }
+        )
+    return summary
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    experiments = load_experiments()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--fixer",
-        choices=["rule", "model"],
+        choices=["rule", "model", "replay"],
         default="rule",
-        help="which fixer backend to use",
+        help="replay only tokenizes and simulates (no models or tests)",
     )
     parser.add_argument(
-        "--max-tasks",
-        type=int,
-        default=None,
-        help="maximum number of tasks per experiment",
+        "--experiment",
+        choices=[e["name"] for e in experiments],
+        help="only run this arm, e.g. on a fresh server",
     )
+    parser.add_argument("--max-tasks", type=int)
+    parser.add_argument("--tokenizer", default="byte", help="byte, tiktoken:NAME or hf:LOCAL_DIR")
+    parser.add_argument("--context-profile", choices=["short", "long"], default="short")
+    parser.add_argument("--block-size", type=int, default=16)
+    parser.add_argument("--capacity-blocks", type=int, default=128)
+    parser.add_argument("--sweep", type=int, nargs="+", default=[0, 8, 32, 64, 128, 256, 512, 2048])
+    parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--seed", type=int, help="paired random order, incremented each repetition")
+    parser.add_argument(
+        "--stream", action="store_true", help="measure time to first nonempty content"
+    )
+    parser.add_argument("--isolation", choices=["process", "docker"])
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
-
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    all_rows = []
-
-    for experiment in load_experiments():
-        experiment_name = experiment["name"]
-
-        print(f"Running {experiment_name} with {args.fixer} fixer...")
-
-        rows = run_one_experiment(
-            experiment_name=experiment_name,
-            prompt_mode=experiment["prompt_mode"],
-            order_mode=experiment["order_mode"],
-            fixer_name=args.fixer,
-            max_tasks=args.max_tasks,
+    if args.repetitions < 1 or min(args.sweep) < 0 or not get_task_dirs():
+        parser.error("Need tasks, positive repetitions and nonnegative sweep capacities")
+    if args.stream and args.fixer != "model":
+        parser.error("--stream requires --fixer model")
+    replay = args.fixer == "replay"
+    output = args.output_dir or Path("results/replay" if replay else "results")
+    run_id = uuid.uuid4().hex
+    # Only memoize tokenization, never model responses or cache state.
+    encode = lru_cache(maxsize=256)(load_encoder(args.tokenizer))
+    if args.tokenizer == "byte":
+        print("Offline byte proxy selected. Use hf:LOCAL_DIR for model chat token IDs.")
+    if args.fixer == "model" and (not args.experiment or args.repetitions > 1):
+        print(
+            "Server cache persists across conditions. Use a fresh server per arm for timing studies."
         )
+    all_rows, sweep_rows = [], []
+    for experiment in experiments:
+        name = experiment["name"]
+        if args.experiment and args.experiment != name:
+            continue
+        print(f"Running {name} with {args.fixer}...")
+        traces, rows = {}, []
+        for i in range(args.repetitions):
+            rows.extend(
+                run_one_experiment(
+                    name,
+                    experiment["prompt_mode"],
+                    experiment["order_mode"],
+                    args.fixer,
+                    args.max_tasks,
+                    tokenizer=args.tokenizer,
+                    encode=encode,
+                    block_size=args.block_size,
+                    capacity_blocks=args.capacity_blocks,
+                    context_profile=args.context_profile,
+                    repetition=i + 1,
+                    seed=None if args.seed is None else args.seed + i,
+                    stream=args.stream,
+                    isolation=args.isolation,
+                    timeout_seconds=args.timeout_seconds,
+                    run_id=run_id,
+                    sweep=traces,
+                )
+            )
+        sweep_rows.extend(capacity_sweep(rows, traces, args.sweep + [args.capacity_blocks]))
         all_rows.extend(rows)
-
-    if not all_rows:
-        raise ValueError("No experiment rows were generated.")
-
-    with open(OUTPUT_PATH, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(all_rows)
-
-    print(f"Saved experiment results to {OUTPUT_PATH}")
+    write_csv(output / ("replay_results.csv" if replay else "experiment_results.csv"), all_rows)
+    write_csv(output / "cache_sweep.csv", sweep_rows)
+    print(f"Saved {len(all_rows)} requests and capacity sweep in {output}")
 
 
 if __name__ == "__main__":

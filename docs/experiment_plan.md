@@ -1,73 +1,50 @@
-# Experiment Plan
+# Next experiment — serving cost at matched repair quality
 
-I am using this file to keep track of what the benchmark is actually testing.
+**Hypothesis.** With limited KV capacity, grouping tasks reduces time to first
+content more when shared text comes first. The effect shrinks if the cache
+can hold all useful prefixes. A longer shared prefix may still cost more in
+absolute uncached work.
 
-## Main question
+## Before collecting results
 
-Can coding-agent repair tasks be arranged in a more cache-friendly way?
+1. Freeze model, tokenizer, template, generation parameters, input lengths,
+   GPU, engine revision, cache budget, concurrency and request arrival policy.
+   Confirm that the server reports cache counters. Keep dedicated logs for
+   version information, allocation, resets and errors.
+2. Cross layout and order with prefix caching enabled and disabled.
+   Keep the no-repository arm separate. Use paired seeds across arms.
+   Counterbalance arm order across trials. Use the same warmup with unrelated
+   text, then clear cached prefixes and verify a cold first request.
+   A new client connection does not clear the server.
+3. Choose the quality non-inferiority margin, minimum useful latency gain,
+   number of independent repository clusters and repetitions before evaluation.
+   Twelve small public functions are suitable for debugging. Expand to held-out
+   repository snapshots with private tests and realistic retrieval traces
+   before making general quality claims.
 
-The current version only tests this on a small toy benchmark. It does not prove real LLM serving speedups yet. For now, it checks whether prompt layout and task order create more shared prefix structure.
+## Measure
 
-## Current hypothesis
+Use [the local backend instructions](v1_2_local_backends.md) for one arm at a
+time. For each pair verify identical task IDs, input digests and positions
+between cache on/off. Keep a log of aborted trials, timeouts, errors and
+unsupported telemetry. A silent retry can prime the cache and bias a result.
 
-Coding agents repeat a lot of the same text: instructions, output format, repo context, and task setup.
+Report per-trial median and tail first-content time, total call latency,
+server cached/input token totals, output length, solved tasks, and total
+model time per successful repair including failed calls. If nothing passes,
+report the last metric as undefined. The client is serial with intervening
+pytest runs. Throughput under concurrency needs a separate load generator.
 
-If the repeated parts are placed at the front of the prompt, then the prompt should be more friendly to prefix caching / KV-cache reuse.
+## Analyze
 
-If similar tasks are placed next to each other, adjacent prompts should also share more context.
+For each layout and order, measure the paired on/off timing difference
+on identical requests. Compare those differences across layouts and then
+orders. Show the per-trial distribution. Keep cold requests in the main
+estimate and label warm-only estimates separately. Check whether changes
+track server-reported cache counts or merely changes in generated length.
 
-## Runs right now
-
-The experiment runner compares:
-
-1. normal prompt layout with mixed task order
-2. cache-aware prompt layout with mixed task order
-3. cache-aware prompt layout with grouped task order
-
-The current task groups are:
-
-- math utilities
-- string utilities
-- list utilities
-
-## Metrics
-
-The main metrics right now are:
-
-- best prefix reuse
-- recent prefix reuse
-- prompt tokens
-- repair pass rate
-- fixer call time
-- output size
-
-`best_prefix_reuse` checks the best overlap with any earlier prompt.
-
-`recent_prefix_reuse` checks overlap with the immediately previous prompt. This is useful because task ordering should mostly affect adjacent calls.
-
-## Current result
-
-The current run shows that cache-aware prompts create much higher prefix reuse than the normal prompt layout.
-
-Grouping also improves recent prefix reuse because similar tasks are placed next to each other.
-
-Repair pass rate stays the same under the rule-based baseline, so the prompt changes are not breaking the repair loop in this small setup.
-
-## What this does not prove yet
-
-This does not prove real latency gains yet.
-
-The current fixer is rule-based, so its timing is not meaningful as model inference timing.
-
-The task set is still small and toy-like.
-
-The next serious step is to run the same setup with a real model-server backend, and later with vLLM / SGLang on a GPU machine.
-
-## Next things to try
-
-- add more tasks
-- make the task groups more realistic
-- run the model-server backend
-- track retries and failed repair attempts
-- compare pass rate and latency together
-- run the same benchmark through vLLM and SGLang later
+For repair quality show task-level wins, losses and ties between layouts.
+Resample independent repository clusters together with their matched requests
+and repetitions for uncertainty intervals on a larger study. Avoid treating
+shuffles of the same 12 tasks as new independent coding problems. Equal
+aggregate pass rates alone cannot establish equivalence.

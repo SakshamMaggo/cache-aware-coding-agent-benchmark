@@ -1,83 +1,33 @@
 import argparse
 import csv
 import json
-import re
-import subprocess
-import time
+import uuid
 from pathlib import Path
 
-from src.agent_backend import ModelServerFixer, NoFixer, RuleFixer, read_task_text
+from src.agent_backend import pick_fixer
+from src.prompts import build_prompt, read_task_text
+from src.test_runner import DEFAULT_TIMEOUT, run_pytest_for_task
 from src.workspace import reset_run_workspace
 
 
-OUTPUT_PATH = Path("results/repair_results.csv")
-TRACE_PATH = Path("results/repair_traces.jsonl")
-
-
-def parse_pytest_counts(output: str) -> dict:
-    failed_match = re.search(r"(\d+)\s+failed", output)
-    passed_match = re.search(r"(\d+)\s+passed", output)
-
-    failed = int(failed_match.group(1)) if failed_match else 0
-    passed = int(passed_match.group(1)) if passed_match else 0
-
-    return {
-        "tests_passed": passed,
-        "tests_failed": failed,
-        "total_tests": passed + failed,
-    }
-
-
-def run_pytest(task_dir: Path) -> dict:
-    start = time.perf_counter()
-
-    result = subprocess.run(
-        ["pytest", "-q"],
-        cwd=task_dir,
-        capture_output=True,
-        text=True,
-    )
-
-    elapsed = time.perf_counter() - start
-    output = result.stdout + "\n" + result.stderr
-    counts = parse_pytest_counts(output)
-
-    return {
-        "passed": result.returncode == 0,
-        "tests_passed": counts["tests_passed"],
-        "tests_failed": counts["tests_failed"],
-        "total_tests": counts["total_tests"],
-        "runtime_seconds": round(elapsed, 4),
-    }
-
-
-def pick_fixer(name: str):
-    if name == "none":
-        return NoFixer()
-
-    if name == "rule":
-        return RuleFixer()
-
-    if name == "model":
-        return ModelServerFixer()
-
-    raise ValueError(f"Unknown fixer: {name}")
-
-
-def write_trace(trace: dict) -> None:
-    TRACE_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(TRACE_PATH, "a") as f:
-        f.write(json.dumps(trace) + "\n")
-
-
-def repair_task(task_dir: Path, fixer, max_attempts: int) -> dict:
+def repair_task(
+    task_dir: Path,
+    fixer,
+    max_attempts: int,
+    *,
+    isolation: str | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    isolation = isolation or ("docker" if fixer.name == "model_server" else "process")
     code_path = task_dir / "buggy_code.py"
     task_text = read_task_text(task_dir)
     before_code = code_path.read_text()
-
-    before = run_pytest(task_dir)
-
+    before = run_pytest_for_task(task_dir, timeout_seconds, isolation=isolation)
+    if before["status"] != "failed":
+        raise RuntimeError(f"Expected failing tests for {task_dir.name}, got {before['status']}")
+    feedback = ""
     attempts = []
     final_code = before_code
     final_result = before
@@ -92,6 +42,7 @@ def repair_task(task_dir: Path, fixer, max_attempts: int) -> dict:
             task_id=task_dir.name,
             task_text=task_text,
             buggy_code=current_code,
+            prompt=build_prompt(task_dir, "cache_aware", feedback=feedback),
         )
 
         call_info = fixer.last_call
@@ -99,7 +50,8 @@ def repair_task(task_dir: Path, fixer, max_attempts: int) -> dict:
         total_fix_call_ms += float(call_info.get("latency_seconds", 0)) * 1000
 
         code_path.write_text(fixed_code)
-        result = run_pytest(task_dir)
+        result = run_pytest_for_task(task_dir, timeout_seconds, isolation=isolation)
+        feedback = result["short_failure"]
 
         attempts.append(
             {
@@ -108,9 +60,15 @@ def repair_task(task_dir: Path, fixer, max_attempts: int) -> dict:
                 "tests_passed": result["tests_passed"],
                 "tests_failed": result["tests_failed"],
                 "model": call_info.get("model", ""),
-                "model_latency_seconds": call_info.get("latency_seconds", ""),
+                "model_latency_seconds": call_info.get("latency_seconds")
+                if call_info.get("backend_type")
+                else None,
                 "backend_type": call_info.get("backend_type", ""),
-                "base_url": call_info.get("base_url", ""),
+                "status": result["status"],
+                "test_feedback": feedback,
+                "prompt_sha256": call_info.get("prompt_sha256"),
+                "server_prompt_tokens": call_info.get("server_prompt_tokens"),
+                "server_cached_tokens": call_info.get("server_cached_tokens"),
                 "prompt_chars": call_info.get("prompt_chars", ""),
                 "output_chars": call_info.get("output_chars", ""),
             }
@@ -134,9 +92,10 @@ def repair_task(task_dir: Path, fixer, max_attempts: int) -> dict:
         "attempts_used": len(attempts),
         "max_attempts": max_attempts,
         "total_fix_call_ms": round(total_fix_call_ms, 4),
-        "last_model_latency_seconds": last_call.get("latency_seconds", ""),
+        "last_model_latency_seconds": last_call.get("latency_seconds")
+        if last_call.get("backend_type")
+        else None,
         "last_backend_type": last_call.get("backend_type", ""),
-        "last_base_url": last_call.get("base_url", ""),
         "last_prompt_chars": last_call.get("prompt_chars", ""),
         "last_output_chars": last_call.get("output_chars", ""),
     }
@@ -162,13 +121,17 @@ def main() -> None:
         default=None,
         help="maximum number of tasks to repair",
     )
+    parser.add_argument("--isolation", choices=["docker", "process"])
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--output-dir", type=Path, default=Path("results"))
     args = parser.parse_args()
-
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    if TRACE_PATH.exists():
-        TRACE_PATH.unlink()
-
+    if args.max_attempts < 1 or (args.max_tasks is not None and args.max_tasks < 1):
+        parser.error("attempt and task limits must be positive")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = args.output_dir / "repair_results.csv"
+    trace_path = args.output_dir / "repair_traces.jsonl"
+    run_id = uuid.uuid4().hex
+    traces = []
     run_dir = reset_run_workspace()
     fixer = pick_fixer(args.fixer)
 
@@ -190,18 +153,22 @@ def main() -> None:
             task_dir=task_dir,
             fixer=fixer,
             max_attempts=args.max_attempts,
+            isolation=args.isolation,
+            timeout_seconds=args.timeout_seconds,
         )
 
         before = result["before"]
         after = result["after"]
 
-        write_trace(
+        traces.append(
             {
+                "run_id": run_id,
                 "task_id": result["task_id"],
                 "fixer": result["fixer"],
                 "model": result["model"],
                 "backend_type": result["last_backend_type"],
-                "base_url": result["last_base_url"],
+                "isolation": after["isolation"],
+                "test_status": after["status"],
                 "attempts_used": result["attempts_used"],
                 "max_attempts": result["max_attempts"],
                 "before_passed": before["passed"],
@@ -214,6 +181,7 @@ def main() -> None:
 
         rows.append(
             {
+                "run_id": run_id,
                 "task_id": result["task_id"],
                 "before_passed": before["passed"],
                 "before_tests_passed": before["tests_passed"],
@@ -226,7 +194,8 @@ def main() -> None:
                 "fixer": result["fixer"],
                 "model": result["model"],
                 "backend_type": result["last_backend_type"],
-                "base_url": result["last_base_url"],
+                "isolation": after["isolation"],
+                "test_status": after["status"],
                 "attempts_used": result["attempts_used"],
                 "max_attempts": result["max_attempts"],
                 "total_fix_call_ms": result["total_fix_call_ms"],
@@ -239,13 +208,17 @@ def main() -> None:
     if not rows:
         raise ValueError("No repair tasks found.")
 
-    with open(OUTPUT_PATH, "w", newline="") as f:
+    with trace_path.open("w") as f:
+        for trace in traces:
+            f.write(json.dumps(trace) + "\n")
+
+    with open(output_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"Saved repair results to {OUTPUT_PATH}")
-    print(f"Saved repair traces to {TRACE_PATH}")
+    print(f"Saved repair results to {output_path}")
+    print(f"Saved repair traces to {trace_path}")
 
 
 if __name__ == "__main__":

@@ -1,75 +1,51 @@
-# v1.2 Local Backend Support
+# Local model servers
 
-This version adds support for OpenAI-compatible model backends such as hosted APIs, vLLM, and SGLang.
+Use a separate environment for a compatible server. Start Docker and build
+the [test image](execution.md) on the benchmark machine before any model
+calls. Model mode defaults to Docker. Keep endpoints on loopback or a trusted
+private network.
 
-The benchmark now has a shared model client layer in `src/model_client.py`. The same repair runner, backend checker, and streaming probe can point to different model servers by changing environment variables.
+With vLLM installed on a suitable GPU, start one server. Check the exact
+prefix-cache switches with `vllm serve --help` for your version.
 
-## What changed
+```bash
+PREFIX_CACHING=on ./scripts/run_vllm_server.sh
+```
 
-- Added `OpenAICompatibleModelClient`
-- Added real backend health checks through `src/check_model_backend.py`
-- Added backend metadata to repair results:
-  - `backend_type`
-  - `base_url`
-- Updated streaming probe to log backend information
-- Added scripts for vLLM and SGLang server startup
-- Added one script to run the local backend experiment end-to-end
+Use `PREFIX_CACHING=off` for a separate control run. For SGLang use
+`./scripts/run_sglang_server.sh` and check the installed version's radix
+cache settings. Neither engine is installed by the baseline dependencies.
 
-## Environment variables
+In the benchmark environment set the endpoint and the model name. For
+SGLang use `MODEL_BACKEND=sglang` and `http://127.0.0.1:30000/v1`.
 
-For hosted API use:
+```bash
+export MODEL_BACKEND=vllm
+export MODEL_BASE_URL=http://127.0.0.1:8000/v1
+export MODEL_API_KEY=EMPTY
+export MODEL_NAME=Qwen/Qwen2.5-Coder-1.5B-Instruct
+```
 
-    export MODEL_NAME=gpt-4.1-mini
-    export MODEL_API_KEY=your_key_here
-    unset MODEL_BASE_URL
-    export MODEL_BACKEND=hosted
+For a smoke test only, `./scripts/run_local_backend_experiment.sh vllm`
+checks the server, sends a streamed probe and attempts three repairs.
+It warms the server. It does not run the layout comparison.
 
-For vLLM use:
+For one measurement on a dedicated fresh server, use a local copy of the
+server's exact tokenizer (see [study](current_results.md) for an example).
+Choose a new output directory per arm, cache setting and seed.
 
-    export MODEL_BACKEND=vllm
-    export MODEL_BASE_URL=http://localhost:8000/v1
-    export MODEL_API_KEY=EMPTY
-    export MODEL_NAME=Qwen/Qwen2.5-Coder-1.5B-Instruct
+```bash
+python -m src.experiment_runner --fixer model --stream \
+  --experiment cache_grouped --seed 42 --context-profile long \
+  --tokenizer hf:../qwen --output-dir results/vllm-on-grouped-42
+```
 
-For SGLang use:
+Only request streaming on servers supporting usage chunks. See
+[streaming metrics](streaming_probe.md) and the [trial plan](experiment_plan.md).
+Server trials require operator control of cache state. The simulator resets
+automatically, the server does not.
 
-    export MODEL_BACKEND=sglang
-    export MODEL_BASE_URL=http://127.0.0.1:30000/v1
-    export MODEL_API_KEY=EMPTY
-    export MODEL_NAME=Qwen/Qwen2.5-Coder-1.5B-Instruct
-
-## Start a local server
-
-vLLM:
-
-    MODEL_PATH=Qwen/Qwen2.5-Coder-1.5B-Instruct ./scripts/run_vllm_server.sh
-
-SGLang:
-
-    MODEL_PATH=Qwen/Qwen2.5-Coder-1.5B-Instruct ./scripts/run_sglang_server.sh
-
-## Run the benchmark against a local backend
-
-In another terminal, after the server is running:
-
-    ./scripts/run_local_backend_experiment.sh vllm
-
-or:
-
-    ./scripts/run_local_backend_experiment.sh sglang
-
-By default this runs:
-
-    python -m src.check_model_backend
-    python -m src.streaming_probe
-    python -m src.repair_runner --fixer model --max-tasks 3 --max-attempts 1
-
-You can change the number of tasks:
-
-    MAX_TASKS=12 ./scripts/run_local_backend_experiment.sh vllm
-
-## Notes
-
-This is not yet a full serving benchmark. It is the first local-backend integration layer. The goal is to make the existing cache-aware coding-agent benchmark runnable against local OpenAI-compatible model servers.
-
-A future version can add repeated trials, prefix-cache-specific measurements, batching experiments, and context reliability metrics.
+For hosted endpoints configure the corresponding model name, URL and key
+locally. Never commit credentials. Calls can cost money and send code, prompts
+and retry diagnostics to the provider. Without independent cache controls,
+treat times and cache reports as observations.
