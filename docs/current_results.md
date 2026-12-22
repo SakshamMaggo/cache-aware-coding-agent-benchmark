@@ -1,4 +1,7 @@
-# When does grouping help?
+# When does grouping help? · v2 results
+
+These measurements predate the [paired CPU repair pilot](paired_results.md).
+They remain separate because the workloads and cache interventions differ.
 
 The strongest scheduling effect in this pilot appears at an intermediate
 cache budget. If a shared prefix cannot be retained, only part of it helps.

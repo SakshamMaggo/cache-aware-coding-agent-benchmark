@@ -1,7 +1,7 @@
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Optional
 
 from src.env_loader import load_env
 from src.prompts import digest
@@ -21,9 +21,71 @@ class ModelCallResult:
     cached_tokens: int | None = None
     completion_tokens: int | None = None
     ttft_seconds: float | None = None
+    cache_source: str | None = None
+    cache_status: str | None = None
 
 
-def get_backend_type(base_url: Optional[str]) -> str:
+def usage_columns(record: ModelCallResult | Mapping) -> dict:
+    """Project a client result or stored row, leaving older and control fields blank."""
+    columns = {}
+    for name in (
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "cache_source",
+        "cache_status",
+    ):
+        key = f"server_{name}"
+        columns[key] = (
+            record.get(key)
+            if isinstance(record, Mapping)
+            else getattr(record, name, None)
+        )
+    return columns
+
+
+def _field(obj, key):
+    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+
+def _count(values: list) -> int | None:
+    """Accept only explicit, consistent nonnegative integers across aliases."""
+    if not values or any(type(n) is not int or n < 0 or n != values[0] for n in values):
+        return None
+    return values[0]
+
+
+def normalize_usage(usage) -> dict:
+    """Normalize Chat Completions or Responses usage without inferring cache hits."""
+    inputs = [_field(usage, key) for key in ("prompt_tokens", "input_tokens")]
+    outputs = [_field(usage, key) for key in ("completion_tokens", "output_tokens")]
+    inputs = [n for n in inputs if n is not None]
+    prompt = _count(inputs)
+    counts = {}
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        value = _field(_field(usage, key), "cached_tokens")
+        if value is not None:
+            counts[f"usage.{key}.cached_tokens"] = value
+    cached = _count(list(counts.values()))
+    if usage is None:
+        status = "missing_usage"
+    elif not counts:
+        status = "unreported"
+    elif cached is None or (inputs and (prompt is None or cached > prompt)):
+        status = "invalid"
+        cached = None
+    else:
+        status = "reported_zero" if cached == 0 else "reported"
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": _count([n for n in outputs if n is not None]),
+        "cached_tokens": cached,
+        "cache_source": next(iter(counts), None),
+        "cache_status": status,
+    }
+
+
+def get_backend_type(base_url: str | None) -> str:
     if not base_url:
         return "hosted"
 
@@ -48,7 +110,9 @@ class OpenAICompatibleModelClient:
 
         self.model = os.getenv("MODEL_NAME", "local-code-model")
         self.api_key = os.getenv("MODEL_API_KEY") or os.getenv("OPENAI_API_KEY")
-        self.base_url = os.getenv("MODEL_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None
+        self.base_url = (
+            os.getenv("MODEL_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None
+        )
         self.backend_type = get_backend_type(self.base_url)
 
         if not self.api_key:
@@ -78,9 +142,15 @@ class OpenAICompatibleModelClient:
     def stream_chat(self, prompt: str, temperature: float = 0) -> ModelCallResult:
         return self._request(prompt, temperature, stream=True)
 
-    def _request(self, prompt: str, temperature: float, stream: bool) -> ModelCallResult:
+    def _request(
+        self, prompt: str, temperature: float, stream: bool
+    ) -> ModelCallResult:
         messages = [{"role": "user", "content": prompt}]
-        options = {"stream": True, "stream_options": {"include_usage": True}} if stream else {}
+        options = (
+            {"stream": True, "stream_options": {"include_usage": True}}
+            if stream
+            else {}
+        )
         start = time.perf_counter()
         response = self.client.chat.completions.create(
             model=self.model,
@@ -94,19 +164,22 @@ class OpenAICompatibleModelClient:
             parts = []
             for chunk in response:
                 # Some providers send usage on a final chunk with no choices.
-                if getattr(chunk, "usage", None) is not None:
-                    usage = chunk.usage
-                if chunk.choices and chunk.choices[0].delta.content:
+                chunk_usage = _field(chunk, "usage")
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                choices = _field(chunk, "choices")
+                content = choices and _field(_field(choices[0], "delta"), "content")
+                if content:
                     if ttft is None:
                         ttft = time.perf_counter() - start
-                    parts.append(chunk.choices[0].delta.content)
+                    parts.append(content)
             text = "".join(parts)
         else:
-            text = response.choices[0].message.content or ""
-            usage = getattr(response, "usage", None)
+            message = _field(_field(response, "choices")[0], "message")
+            text = _field(message, "content") or ""
+            usage = _field(response, "usage")
 
         elapsed = time.perf_counter() - start
-        details = getattr(usage, "prompt_tokens_details", None)
         return ModelCallResult(
             text=text,
             model=self.model,
@@ -116,8 +189,6 @@ class OpenAICompatibleModelClient:
             prompt_chars=len(messages[0]["content"]),
             prompt_sha256=digest(messages[0]["content"]),
             output_chars=len(text),
-            prompt_tokens=getattr(usage, "prompt_tokens", None),
-            cached_tokens=getattr(details, "cached_tokens", None),
-            completion_tokens=getattr(usage, "completion_tokens", None),
             ttft_seconds=ttft,
+            **normalize_usage(usage),
         )

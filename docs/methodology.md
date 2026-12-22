@@ -1,5 +1,10 @@
 # What a comparison identifies
 
+The [paired repair audit](paired_audit.md) now tests a narrow part of the
+utility question. It generates one answer per layout and grades it on public
+and held-out inputs. Use [provider provenance](streaming_probe.md#usage-provenance-after-the-v2-baseline)
+when interpreting server results.
+
 CACAB splits three questions that can otherwise be easy to confuse.
 
 1. **Opportunity.** How much input could a specified cache policy reuse?

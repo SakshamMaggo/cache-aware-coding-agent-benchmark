@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import math
 import os
 import re
@@ -44,7 +45,11 @@ def parse_pytest_counts(output: str) -> dict:
     summary = output.rstrip().rpartition("\n")[2][:256]
     counts = {key: int(n) for n, key in re.findall(r"(\d+) (failed|passed)\b", summary)}
     passed, failed = counts.get("passed", 0), counts.get("failed", 0)
-    return {"tests_passed": passed, "tests_failed": failed, "total_tests": passed + failed}
+    return {
+        "tests_passed": passed,
+        "tests_failed": failed,
+        "total_tests": passed + failed,
+    }
 
 
 def extract_short_failure(output: str) -> str:
@@ -72,7 +77,7 @@ def _copy_task(task_dir: Path, work: Path) -> None:
     work.chmod(0o755)  # Readable by the unprivileged container user.
 
 
-def _docker_command(work: Path, name: str) -> list[str]:
+def _docker_command(work: Path, name: str, args: list[str]) -> list[str]:
     return [
         "docker",
         "run",
@@ -100,7 +105,7 @@ def _docker_command(work: Path, name: str) -> list[str]:
         "PATH=/usr/local/bin:/usr/bin:/bin",
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
         "python",
-        *PYTEST_ARGS,
+        *args,
     ]
 
 
@@ -141,8 +146,94 @@ def _execute(command: list[str], work: Path, timeout: float, env: dict | None) -
     return code, tail.decode("utf-8", errors="replace")
 
 
+def _run_docker(work: Path, args: list[str], timeout: float) -> tuple[int, str]:
+    if not shutil.which("docker"):
+        raise RuntimeError("Docker is required. See docs/execution.md.")
+    name = f"cacab-{uuid.uuid4().hex}"
+    try:
+        # Docker CLI needs its host context. Container uses env -i.
+        code, output = _execute(_docker_command(work, name, args), work, timeout, None)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        # Terminating the CLI leaves a detached container in the daemon.
+        try:
+            cleanup = subprocess.run(
+                ["docker", "rm", "-f", name],
+                check=False,
+                timeout=5,
+                capture_output=True,
+            )
+        except subprocess.TimeoutExpired as cleanup_error:
+            raise RuntimeError(f"Could not confirm cleanup of container {name}") from cleanup_error
+        if cleanup.returncode and b"No such container" not in cleanup.stderr:
+            raise RuntimeError(f"Could not confirm cleanup of container {name}") from exc
+        raise
+    if code in (125, 126, 127):
+        raise RuntimeError(f"Docker failed. See docs/execution.md. {output[-500:]}")
+    return code, output
+
+
+# Only names and positional arguments cross the boundary. Results are untrusted
+# data and are scored by the caller outside the candidate's interpreter.
+_CASE_DRIVER = r"""
+import json, sys
+sys.path.insert(0, "/task")
+import buggy_code
+fn = getattr(buggy_code, sys.argv[1])
+outputs = [fn(*args) for args in json.loads(sys.argv[2])]
+print("\nCACAB_OUTPUT=" + json.dumps(outputs, allow_nan=False, separators=(",", ":")))
+"""
+
+
+def run_isolated_cases(
+    code: str,
+    function: str,
+    inputs: list[list],
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Run one batch in a fresh Docker container with no tests or expected values."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive and finite")
+    if not function.isidentifier() or any(not isinstance(args, list) for args in inputs):
+        raise ValueError("Expected a function name and lists of positional arguments")
+    args = [
+        "-I",
+        "-B",
+        "-c",
+        _CASE_DRIVER,
+        function,
+        json.dumps(inputs, allow_nan=False),
+    ]
+    with tempfile.TemporaryDirectory(prefix="cacab-") as directory:
+        work = Path(directory).resolve() / "task"
+        work.mkdir()
+        candidate = work / "buggy_code.py"
+        candidate.write_text(code, encoding="utf-8")
+        candidate.chmod(0o444)
+        work.chmod(0o755)
+        try:
+            exit_code, output = _run_docker(work, args, timeout_seconds)
+        except subprocess.TimeoutExpired:
+            return {"status": "timeout", "outputs": []}
+
+    failure = {"status": "error", "outputs": []}
+    line = output.rstrip().rpartition("\n")[2]
+    if exit_code or not line.startswith("CACAB_OUTPUT="):
+        return failure
+    try:
+        outputs = json.loads(line.removeprefix("CACAB_OUTPUT="))
+        if not isinstance(outputs, list) or len(outputs) != len(inputs):
+            return failure
+        json.dumps(outputs, allow_nan=False)  # Reject non-finite numbers, including 1e999.
+    except (ValueError, RecursionError):
+        return failure
+    return {"status": "ok", "outputs": outputs}
+
+
 def run_pytest_for_task(
-    task_dir: Path, timeout_seconds: float = DEFAULT_TIMEOUT, *, isolation: str = "process"
+    task_dir: Path,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+    *,
+    isolation: str = "process",
 ) -> dict:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive and finite")
@@ -153,38 +244,26 @@ def run_pytest_for_task(
         work = Path(directory).resolve() / "task"
         work.mkdir()
         _copy_task(task_dir, work)
-        if isolation == "docker":
-            if not shutil.which("docker"):
-                raise RuntimeError("Docker is required. See docs/execution.md.")
-            name = f"cacab-{uuid.uuid4().hex}"
-            command = _docker_command(work, name)
-            env = None  # Docker CLI needs its host context. Container uses env -i.
-        else:
-            command = [sys.executable, *PYTEST_ARGS]
-            env = {"HOME": str(work), "PATH": os.defpath, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
-
         try:
-            code, output = _execute(command, work, timeout_seconds, env)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             if isolation == "docker":
-                # Terminating the CLI leaves a detached container in the daemon.
-                cleanup = subprocess.run(
-                    ["docker", "rm", "-f", name],
-                    timeout=5,
-                    capture_output=True,
-                )
-                if cleanup.returncode and b"No such container" not in cleanup.stderr:
-                    raise RuntimeError(f"Could not confirm cleanup of container {name}") from exc
-            if isinstance(exc, KeyboardInterrupt):
-                raise
+                code, output = _run_docker(work, PYTEST_ARGS, timeout_seconds)
+            else:
+                env = {
+                    "HOME": str(work),
+                    "PATH": os.defpath,
+                    "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                }
+                code, output = _execute([sys.executable, *PYTEST_ARGS], work, timeout_seconds, env)
+        except subprocess.TimeoutExpired:
             status, output = "timeout", ""
             feedback = f"Tests timed out after {timeout_seconds:g}s"
         else:
             if output.strip().endswith("No module named pytest"):
                 raise RuntimeError("Install pytest in the test environment before benchmarking.")
-            if isolation == "docker" and (
-                code in (125, 126, 127)
-                or (code == 1 and not parse_pytest_counts(output)["tests_failed"])
+            if (
+                isolation == "docker"
+                and code == 1
+                and not parse_pytest_counts(output)["tests_failed"]
             ):
                 raise RuntimeError(f"Docker failed. See docs/execution.md. {output[-500:]}")
             if code == 0 and re.fullmatch(

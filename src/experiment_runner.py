@@ -14,6 +14,7 @@ from pathlib import Path
 
 from src.agent_backend import pick_fixer
 from src.metrics import load_encoder
+from src.model_client import usage_columns
 from src.prefix_cache import PrefixCache
 from src.prompts import (
     build_prompt,
@@ -93,9 +94,7 @@ def evaluate(task: Path, prompt: str, fixer, isolation: str, timeout_seconds: fl
         "fix_call_ms": round(elapsed * 1000, 4),
         "model_latency_seconds": call.get("latency_seconds") if call.get("backend_type") else None,
         "ttft_seconds": call.get("ttft_seconds"),
-        "server_prompt_tokens": call.get("server_prompt_tokens"),
-        "server_cached_tokens": call.get("server_cached_tokens"),
-        "server_completion_tokens": call.get("server_completion_tokens"),
+        **usage_columns(call),
         "model_prompt_chars": call.get("prompt_chars"),
         "model_prompt_sha256": call.get("prompt_sha256"),
         "model_output_chars": call.get("output_chars") if call.get("backend_type") else None,
