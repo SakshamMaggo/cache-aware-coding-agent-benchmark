@@ -1,53 +1,28 @@
-# Latest Run
+# Latest local benchmark
 
-This is a quick summary from the latest local run.
+Fixer `rule_baseline` · model `rule_based` · context `short` · encoding `byte` · 1 trial(s) per arm
 
-## Prompt layout
+The simulation starts cold each trial with 128 blocks of 16 input units. Fractions use total input across requests, including cold starts.
 
-| run | recent reuse | best reuse | pass rate | avg prompt tokens |
-|---|---:|---:|---:|---:|
-| cache_grouped | 0.331 | 0.350 | 50.0% | 134.8 |
-| cache_no_repo_grouped | 0.332 | 0.332 | 50.0% | 113.8 |
-| cache_original | 0.273 | 0.340 | 50.0% | 134.8 |
-| normal_original | 0.015 | 0.015 | 50.0% | 209.8 |
+Input units are UTF-8 bytes, a tokenizer-independent proxy.
 
-## Backend comparison
+| Arm | Passed / requests | Mean length | Previous prefix | Best prior prefix | Simulated reuse |
+|---|---:|---:|---:|---:|---:|
+| normal_original | 6/12 | 679.8 | 2.1% | 2.1% | 2.0% |
+| normal_grouped | 6/12 | 679.8 | 2.1% | 2.1% | 2.0% |
+| cache_original | 6/12 | 679.8 | 36.7% | 39.3% | 39.0% |
+| cache_grouped | 6/12 | 679.8 | 39.3% | 39.3% | 39.0% |
+| cache_no_repo_grouped | 6/12 | 608.9 | 40.3% | 40.3% | 38.5% |
 
-| backend | tasks | pass rate | avg attempts | failed tests after |
+The no-repository arm removes context and is a separate ablation.
+
+The rule control ignores prompts. Its pass rate checks the harness only. Simulated reuse does not measure inference speed.
+
+## Separate repair controls
+
+| Backend | Tasks | Pass rate | Mean attempts | Failed assertions after repair |
 |---|---:|---:|---:|---:|
 | none | 12 | 0.0% | 2.00 | 22 |
 | rule | 12 | 50.0% | 1.50 | 12 |
 
-## Repair run
-
-- fixed tasks: 6/12
-- attempt rows logged: 18
-- max attempts used by any task: 2
-
-## Model prompt experiment sample
-
-| run | tasks | pass rate | recent reuse | avg model call time |
-|---|---:|---:|---:|---:|
-| cache_grouped | 12 | 91.7% | 0.331 | 1.30s |
-| cache_no_repo_grouped | 12 | 91.7% | 0.332 | 1.36s |
-| cache_original | 12 | 91.7% | 0.273 | 1.21s |
-| normal_original | 12 | 91.7% | 0.015 | 1.73s |
-
-This sample is saved under `examples/sample_model_experiment_results.csv`. It is not run in CI because it needs a private API key.
-
-## Model sample run
-
-- model: gpt-4.1-mini
-- fixed tasks: 11/12
-- avg model call time: 1.57 seconds
-- avg prompt chars: 412.9
-- avg output chars: 183.6
-
-This sample is saved under `examples/`. It is not run in CI because it needs a private API key.
-
-## Notes
-
-- The default local run still uses the rule baseline.
-- The model sample run is saved separately, so CI does not need a private API key.
-- The main useful result right now is that prompt layout and task order change prefix reuse a lot.
-- The next serious step is to test the same setup on less toy-like repair tasks.
+The `rule_baseline` repair trace contains 18 attempts. 6/12 final candidates passed.

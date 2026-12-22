@@ -1,193 +1,120 @@
+"""Summarize the generated experiment and control files, never historical samples."""
+
 from pathlib import Path
 
 import pandas as pd
 
-
 DOC_PATH = Path("docs/latest_run.md")
-EXPERIMENT_PATH = Path("results/experiment_results.csv")
-BACKEND_PATH = Path("results/backend_comparison.csv")
-REPAIR_PATH = Path("results/repair_results.csv")
-ATTEMPT_PATH = Path("results/attempt_results.csv")
-
-MODEL_REPAIR_PATH = Path("examples/sample_model_repair_results.csv")
-MODEL_ATTEMPT_PATH = Path("examples/sample_model_attempt_results.csv")
-MODEL_EXPERIMENT_PATH = Path("examples/sample_model_experiment_results.csv")
-
-def pct(value: float) -> str:
-    return f"{value * 100:.1f}%"
+RESULTS = Path("results")
 
 
-def read_csv(path: Path) -> pd.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(f"Missing {path}. Run the benchmark first.")
+def validate_experiment(df: pd.DataFrame) -> None:
+    if "run_id" not in df or df.empty:
+        raise ValueError("Missing or legacy results. Regenerate with python -m src.run_all")
+    settings = [
+        "run_id",
+        "fixer",
+        "model",
+        "tokenizer",
+        "context_profile",
+        "block_size",
+        "capacity_blocks",
+    ]
+    if len(df[settings].drop_duplicates()) != 1:
+        raise ValueError("Cannot pool different runs or settings")
+    counts = df.groupby(["task_id", "repetition", "experiment"]).size().unstack("experiment")
+    if not counts.eq(1).all().all():
+        raise ValueError("Each arm must contain exactly one copy of each task per repetition")
+    if df.groupby(["prompt_mode", "task_id"])["prompt_sha256"].nunique().ne(1).any():
+        raise ValueError("Prompt changed with schedule or repetition")
+    if df.groupby(["repetition", "order_mode", "task_id"])["position"].nunique().ne(1).any():
+        raise ValueError("Schedule changed across layouts")
+    if df.fixer.eq("model_server").any() and not df.prompt_sha256.eq(df.model_prompt_sha256).all():
+        raise ValueError("Measured prompts differ from model requests")
 
-    return pd.read_csv(path)
 
-
-def add_model_sample(lines: list[str]) -> None:
-    if not MODEL_REPAIR_PATH.exists() or not MODEL_ATTEMPT_PATH.exists():
-        return
-def add_model_experiment_sample(lines: list[str]) -> None:
-    if not MODEL_EXPERIMENT_PATH.exists():
-        return
-
-    model_exp_df = pd.read_csv(MODEL_EXPERIMENT_PATH)
-
-    summary = (
-        model_exp_df.groupby("experiment")
-        .agg(
-            tasks=("task_id", "count"),
-            pass_rate=("after_passed", "mean"),
-            recent_reuse=("recent_prefix_reuse", "mean"),
-            avg_latency=("model_latency_seconds", "mean"),
-        )
-        .reset_index()
-    )
-
-    lines.extend(
-        [
-            "",
-            "## Model prompt experiment sample",
-            "",
-            "| run | tasks | pass rate | recent reuse | avg model call time |",
-            "|---|---:|---:|---:|---:|",
-        ]
-    )
-
-    for _, row in summary.iterrows():
+def experiment_report(df: pd.DataFrame) -> list[str]:
+    validate_experiment(df)
+    run = df.iloc[0]
+    lines = [
+        "# Latest local benchmark",
+        "",
+        f"Fixer `{run.fixer}` · model `{run.model}` · context `{run.context_profile}` · "
+        f"encoding `{run.tokenizer}` · {df.repetition.nunique()} trial(s) per arm",
+        "",
+        f"The simulation starts cold each trial with {run.capacity_blocks} blocks of "
+        f"{run.block_size} input units. Fractions use total input across requests, including cold starts.",
+        "",
+    ]
+    if run.tokenizer == "byte":
+        lines += ["Input units are UTF-8 bytes, a tokenizer-independent proxy.", ""]
+    lines += [
+        "| Arm | Passed / requests | Mean length | Previous prefix | Best prior prefix | Simulated reuse |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for name, group in df.groupby("experiment", sort=False):
+        total = group.prompt_tokens.sum()
         lines.append(
-            "| "
-            f"{row['experiment']} | "
-            f"{int(row['tasks'])} | "
-            f"{pct(row['pass_rate'])} | "
-            f"{row['recent_reuse']:.3f} | "
-            f"{row['avg_latency']:.2f}s |"
+            f"| {name} | {group.after_passed.sum()}/{len(group)} | {total / len(group):.1f} | "
+            f"{group.recent_prefix_tokens.sum() / total:.1%} | {group.best_prefix_tokens.sum() / total:.1%} | "
+            f"{group.simulated_cached_tokens.sum() / total:.1%} |"
         )
-
-    lines.extend(
-        [
+    lines += ["", "The no-repository arm removes context and is a separate ablation.", ""]
+    if run.fixer == "model_server":
+        lines += [
+            "## Server measurements",
             "",
-            "This sample is saved under `examples/sample_model_experiment_results.csv`. It is not run in CI because it needs a private API key.",
+            "Times include client overhead. Cache reports count requests with explicit provider telemetry. "
+            "No server cache flush is implied.",
+            "",
+            "| Arm | Median call (s) | Median first content (s) | Cache reports |",
+            "|---|---:|---:|---:|",
         ]
-    )
-    model_repair_df = pd.read_csv(MODEL_REPAIR_PATH)
-    model_attempt_df = pd.read_csv(MODEL_ATTEMPT_PATH)
-
-    model_name = model_repair_df["model"].iloc[0]
-    total_tasks = len(model_repair_df)
-    fixed_tasks = int(model_repair_df["after_passed"].sum())
-
-    avg_latency = model_attempt_df["model_latency_seconds"].mean()
-    avg_prompt_chars = model_attempt_df["prompt_chars"].mean()
-    avg_output_chars = model_attempt_df["output_chars"].mean()
-
-    lines.extend(
-        [
-            "",
-            "## Model sample run",
-            "",
-            f"- model: {model_name}",
-            f"- fixed tasks: {fixed_tasks}/{total_tasks}",
-            f"- avg model call time: {avg_latency:.2f} seconds",
-            f"- avg prompt chars: {avg_prompt_chars:.1f}",
-            f"- avg output chars: {avg_output_chars:.1f}",
-            "",
-            "This sample is saved under `examples/`. It is not run in CI because it needs a private API key.",
-        ]
-    )
+        for name, group in df.groupby("experiment"):
+            ttft = group.ttft_seconds.dropna()
+            median = f"{ttft.median():.3f}" if len(ttft) else "—"
+            lines.append(
+                f"| {name} | {group.model_latency_seconds.median():.3f} | {median} | "
+                f"{group.server_cached_tokens.count()}/{len(group)} |"
+            )
+    else:
+        lines.append(
+            "The rule control ignores prompts. Its pass rate checks the harness only. "
+            "Simulated reuse does not measure inference speed."
+        )
+    return lines
 
 
 def main() -> None:
-    DOC_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    exp_df = read_csv(EXPERIMENT_PATH)
-    backend_df = read_csv(BACKEND_PATH)
-    repair_df = read_csv(REPAIR_PATH)
-    attempt_df = read_csv(ATTEMPT_PATH)
-
-    exp_summary = (
-        exp_df.groupby("experiment")
-        .agg(
-            recent_reuse=("recent_prefix_reuse", "mean"),
-            best_reuse=("best_prefix_reuse", "mean"),
-            pass_rate=("after_passed", "mean"),
-            avg_prompt_tokens=("prompt_tokens", "mean"),
-        )
-        .reset_index()
-    )
-
-    lines = [
-        "# Latest Run",
+    lines = experiment_report(pd.read_csv(RESULTS / "experiment_results.csv"))
+    controls = pd.read_csv(RESULTS / "backend_comparison.csv")
+    repairs = pd.read_csv(RESULTS / "repair_results.csv")
+    attempts = pd.read_csv(RESULTS / "attempt_results.csv")
+    if (
+        len(attempts) != repairs.attempts_used.sum()
+        or repairs.run_id.nunique() != 1
+        or not attempts.run_id.eq(repairs.run_id.iloc[0]).all()
+    ):
+        raise ValueError("Repair and attempt files differ. Rerun python -m src.trace_analyzer")
+    lines += [
         "",
-        "This is a quick summary from the latest local run.",
+        "## Separate repair controls",
         "",
-        "## Prompt layout",
-        "",
-        "| run | recent reuse | best reuse | pass rate | avg prompt tokens |",
+        "| Backend | Tasks | Pass rate | Mean attempts | Failed assertions after repair |",
         "|---|---:|---:|---:|---:|",
     ]
-
-    for _, row in exp_summary.iterrows():
+    for row in controls.itertuples():
         lines.append(
-            "| "
-            f"{row['experiment']} | "
-            f"{row['recent_reuse']:.3f} | "
-            f"{row['best_reuse']:.3f} | "
-            f"{pct(row['pass_rate'])} | "
-            f"{row['avg_prompt_tokens']:.1f} |"
+            f"| {row.backend_run} | {row.tasks} | {row.pass_rate:.1%} | "
+            f"{row.avg_attempts:.2f} | {row.failed_tests_after} |"
         )
-
-    lines.extend(
-        [
-            "",
-            "## Backend comparison",
-            "",
-            "| backend | tasks | pass rate | avg attempts | failed tests after |",
-            "|---|---:|---:|---:|---:|",
-        ]
-    )
-
-    for _, row in backend_df.iterrows():
-        lines.append(
-            "| "
-            f"{row['backend_run']} | "
-            f"{int(row['tasks'])} | "
-            f"{pct(row['pass_rate'])} | "
-            f"{row['avg_attempts']:.2f} | "
-            f"{int(row['failed_tests_after'])} |"
-        )
-
-    total_tasks = len(repair_df)
-    fixed_tasks = int(repair_df["after_passed"].sum())
-    attempt_rows = len(attempt_df)
-    max_attempts_used = int(repair_df["attempts_used"].max())
-
-    lines.extend(
-        [
-            "",
-            "## Repair run",
-            "",
-            f"- fixed tasks: {fixed_tasks}/{total_tasks}",
-            f"- attempt rows logged: {attempt_rows}",
-            f"- max attempts used by any task: {max_attempts_used}",
-        ]
-    )
-
-    add_model_sample(lines)
-    add_model_experiment_sample(lines)
-    lines.extend(
-        [
-            "",
-            "## Notes",
-            "",
-            "- The default local run still uses the rule baseline.",
-            "- The model sample run is saved separately, so CI does not need a private API key.",
-            "- The main useful result right now is that prompt layout and task order change prefix reuse a lot.",
-            "- The next serious step is to test the same setup on less toy-like repair tasks.",
-            "",
-        ]
-    )
-
+    lines += [
+        "",
+        f"The `{repairs.fixer.iloc[0]}` repair trace contains {len(attempts)} attempts. "
+        f"{repairs.after_passed.sum()}/{len(repairs)} final candidates passed.",
+        "",
+    ]
+    DOC_PATH.parent.mkdir(parents=True, exist_ok=True)
     DOC_PATH.write_text("\n".join(lines))
     print(f"Saved report to {DOC_PATH}")
 

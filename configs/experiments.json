@@ -1,26 +1,9 @@
 {
   "experiments": [
-    {
-      "name": "normal_original",
-      "prompt_mode": "normal",
-      "order_mode": "original"
-    },
-    {
-      "name": "cache_original",
-      "prompt_mode": "cache_aware",
-      "order_mode": "original"
-    },
-    {
-      "name": "cache_grouped",
-      "prompt_mode": "cache_aware",
-      "order_mode": "grouped"
-
-      },
-    {
-      "name": "cache_no_repo_grouped",
-      "prompt_mode": "cache_no_repo",
-      "order_mode": "grouped"
-
-    }
+    {"name": "normal_original", "prompt_mode": "normal", "order_mode": "original"},
+    {"name": "normal_grouped", "prompt_mode": "normal", "order_mode": "grouped"},
+    {"name": "cache_original", "prompt_mode": "cache_aware", "order_mode": "original"},
+    {"name": "cache_grouped", "prompt_mode": "cache_aware", "order_mode": "grouped"},
+    {"name": "cache_no_repo_grouped", "prompt_mode": "cache_no_repo", "order_mode": "grouped"}
   ]
 }

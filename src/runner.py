@@ -1,11 +1,13 @@
+"""Legacy synthetic demo. Its fabricated latencies are excluded from all reports."""
+
 import csv
 from pathlib import Path
 
 from src.backends import DummyBackend
-from src.metrics import count_tokens, cacheability_score
-from src.prompts import build_normal_prompt, build_cache_aware_prompt
-from src.scheduler import random_order, cache_aware_order
-
+from src.metrics import load_encoder
+from src.prefix_cache import PrefixCache
+from src.prompts import build_cache_aware_prompt, build_normal_prompt
+from src.scheduler import cache_aware_order, random_order
 
 TASKS = [
     {
@@ -55,7 +57,8 @@ TASKS = [
 
 def run_experiment(experiment_name: str, prompt_style: str, ordering: str) -> list[dict]:
     backend = DummyBackend()
-    previous_prompts = []
+    cache = PrefixCache()
+    encode = load_encoder("byte")
     rows = []
 
     if ordering == "random":
@@ -73,8 +76,8 @@ def run_experiment(experiment_name: str, prompt_style: str, ordering: str) -> li
         else:
             raise ValueError(f"Unknown prompt style: {prompt_style}")
 
-        prompt_tokens = count_tokens(prompt)
-        cache_score = cacheability_score(prompt, previous_prompts)
+        ids = encode(prompt)
+        overlap = cache.observe(ids)
 
         result = backend.generate(prompt)
 
@@ -86,8 +89,8 @@ def run_experiment(experiment_name: str, prompt_style: str, ordering: str) -> li
             "prompt_style": prompt_style,
             "ordering": ordering,
             "backend": result["backend"],
-            "prompt_tokens": prompt_tokens,
-            "cacheability_score": cache_score,
+            "prompt_bytes": len(ids),
+            "byte_prefix_overlap": overlap["best_prefix_reuse"],
             "latency_seconds": result["latency_seconds"],
             "ttft_seconds": result["ttft_seconds"],
             "tokens_per_second": result["tokens_per_second"],
@@ -95,7 +98,6 @@ def run_experiment(experiment_name: str, prompt_style: str, ordering: str) -> li
         }
 
         rows.append(row)
-        previous_prompts.append(prompt)
 
     return rows
 

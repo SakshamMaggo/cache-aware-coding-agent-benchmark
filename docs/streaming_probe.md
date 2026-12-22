@@ -1,36 +1,17 @@
-# Streaming Probe
+# Streaming measurements
 
-The streaming probe is a small v1.1 addition to the benchmark.
+`python -m src.streaming_probe` sends one chat request to the configured
+endpoint and writes `results/streaming_probe.csv`. This can incur charges.
+Use `python -m src.experiment_runner --fixer model --stream` for task-level
+measurements. Both paths use the same API client.
 
-It sends one streamed chat-completion request to the configured model backend and logs a few serving-side measurements.
+Timing starts before the API request. The first nonempty text delta sets the
+first-content time. Empty role headers and usage-only chunks do not count.
+The full call ends after stream exhaustion. Network buffering, server queues,
+hidden reasoning and multiple tokens in a chunk can all affect these times.
+A blank field means missing data. A server reporting zero cached tokens
+produces a numeric zero. The endpoint must accept
+`stream_options.include_usage`. To test a server lacking this option,
+omit `--stream` on the experiment runner.
 
-## What it logs
-
-The probe saves:
-
-- model name
-- prompt size
-- time to first streamed chunk
-- total streamed latency
-- output size
-- characters per second after the first chunk
-
-The output is written to:
-
-    results/streaming_probe.csv
-
-A saved sample is kept at:
-
-    examples/sample_streaming_probe.csv
-
-## Why this matters
-
-Earlier versions of the project used prefix reuse as a proxy for cache-friendliness.
-
-The streaming probe is a first step toward measuring real serving behavior. It does not prove a full serving-speedup result yet, but it starts moving the benchmark from prompt-structure metrics toward real inference measurements.
-
-## Current limitation
-
-The current sample uses a hosted model backend. That means it can measure client-observed streaming latency, but it cannot directly inspect server-side prefix-cache hits.
-
-The stronger next step is to run the same probe against a local OpenAI-compatible backend such as vLLM or SGLang.
+Do not run a probe on a server reserved for a cold trial. It can prime the cache.

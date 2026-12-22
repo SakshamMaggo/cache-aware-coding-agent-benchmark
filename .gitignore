@@ -10,8 +10,7 @@ __pycache__/
 runs/
 
 # Generated result files
-results/*.csv
-results/*.jsonl
+results/
 
 .env
 

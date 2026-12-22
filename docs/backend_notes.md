@@ -1,35 +1,13 @@
-# Backend Notes
+# Backend guide
 
-Right now, the project uses a small rule-based fixer. That is intentional. I wanted the full loop to work first before adding a paid API or a local GPU server.
+| Fixer | Input used | Intended use |
+|---|---|---|
+| `none` | unchanged source | negative control in the repair runner |
+| `rule` | task ID and source | deterministic harness check |
+| `model` | exact rendered user message | OpenAI-compatible chat completions |
+| `replay` | local token IDs only | simulation without repairs in the experiment runner |
 
-The loop is:
-
-    task
-    -> fixer backend
-    -> proposed code
-    -> pytest
-    -> repair result
-
-The backend is kept generic because I eventually want the same benchmark to run with different serving setups:
-
-- rule-based baseline
-- hosted model server
-- local vLLM endpoint
-- local SGLang endpoint
-
-The main thing I want to compare later is not just whether the code passes tests. For coding agents, the model may be called many times, so serving cost and latency also matter.
-
-Metrics I want to track:
-
-- pass rate
-- tests failed before and after repair
-- fixer call time
-- prompt size
-- output size
-- retries
-- TTFT
-- throughput
-- effect of cache-aware prompt layout
-- effect of grouping similar tasks together
-
-The current version only logs the simpler parts of this. The point is to keep the runner stable first, then plug in model servers and compare them using the same task set.
+See [measurement definitions](methodology.md), [safe execution](execution.md)
+and [local model servers](v1_2_local_backends.md). The optional
+[CPU prefill study](cpu_prefill.md) runs transformer forwards directly
+without the chat API.

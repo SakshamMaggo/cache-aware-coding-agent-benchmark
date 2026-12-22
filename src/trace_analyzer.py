@@ -2,7 +2,6 @@ import csv
 import json
 from pathlib import Path
 
-
 TRACE_PATH = Path("results/repair_traces.jsonl")
 OUTPUT_PATH = Path("results/attempt_results.csv")
 
@@ -32,10 +31,16 @@ def flatten_attempts(traces: list[dict]) -> list[dict]:
         for attempt in trace.get("attempts", []):
             rows.append(
                 {
+                    "run_id": trace.get("run_id"),
                     "task_id": task_id,
                     "fixer": fixer,
                     "attempt": attempt["attempt"],
                     "passed": attempt["passed"],
+                    "status": attempt.get("status"),
+                    "test_feedback": attempt.get("test_feedback"),
+                    "prompt_sha256": attempt.get("prompt_sha256"),
+                    "server_prompt_tokens": attempt.get("server_prompt_tokens"),
+                    "server_cached_tokens": attempt.get("server_cached_tokens"),
                     "tests_passed": attempt["tests_passed"],
                     "tests_failed": attempt["tests_failed"],
                     "model": attempt.get("model", ""),

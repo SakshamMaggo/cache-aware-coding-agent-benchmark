@@ -1,111 +1,108 @@
-# Current Results
+# When does grouping help?
 
-This is a short note on the current 12-task run.
+The strongest scheduling effect in this pilot appears at an intermediate
+cache budget. If a shared prefix cannot be retained, only part of it helps.
+If every prefix fits, requests can find their earlier matches even in a
+shuffled trace. The interval between those extremes is where order matters.
 
-The benchmark currently compares four prompt-layout settings:
+![Cache capacity and paired CPU measurements](../assets/study.png)
 
-1. normal prompt layout with mixed task order
-2. cache-aware prompt layout with mixed task order
-3. cache-aware prompt layout with grouped task order
-4. cache-aware prompt layout without repo context, using grouped task order
+The two panels use different models, input lengths and cache policies.
+The second experiment measures actual computation. It cannot validate
+the first experiment's eviction policy.
 
-The default local run still uses the rule-based baseline. So the default CI-safe result is mainly useful for checking the benchmark pipeline, prompt structure, task ordering, traces, reports, and dashboard. It should not be read as a real model-quality result.
+## 1 · Capacity sweep with Qwen chat tokens
 
-## Main observation
+I/O consists of 12 repair prompts in nine groups. Three groups have two
+tasks each. The other six are singletons. The long profile adds a synthetic
+repository index. The main layouts produced 2,892–3,078 tokens per request.
+Both schedules in a layout use identical token IDs for each task. Changing
+layout changes the total by one token per 12-request trace because token
+boundaries can shift.
 
-The normal prompt layout gives very low adjacent prefix reuse. In the current run, recent prefix reuse stays close to zero.
+The table gives simulated cached tokens divided by all input tokens under
+[serial block LRU](cache_model.md), with 16 tokens per block. Each cell pools
+32 cold-start permutations (seeds 42–73). The grouped arm stably sorts each
+permutation. The 384 requests per arm repeatedly measure the same 12 problems.
 
-The cache-aware prompt layout improves this because shared instructions and repo context are placed earlier in the prompt.
+| Capacity in blocks | Task first, shuffled | Task first, grouped | Shared first, shuffled | Shared first, grouped |
+|---:|---:|---:|---:|---:|
+| 0 | 0% | 0% | 0% | 0% |
+| 8 | 0.50% | 0.50% | 2.06% | 2.53% |
+| 128 | 0.50% | 0.50% | 4.27% | 18.82% |
+| 192 | 0.50% | 0.50% | 5.34% | 25.47% |
+| 512 | 0.50% | 0.50% | 12.66% | 25.47% |
+| 2,048 | 0.50% | 0.50% | 25.47% | 25.47% |
 
-The grouped cache-aware run improves recent prefix reuse further because tasks from similar utility groups are placed closer together.
+At 192 blocks (3,072 positions), grouping the shared-first prompts saved
+227,840 additional simulated input positions out of 1,131,712. With only
+three repeatable groups, a ceiling near one quarter makes sense. Grouping
+task-first prompts cannot recover a long common suffix after an early
+mismatch. These percentages describe this constructed workload. The index
+does not measure naturally occurring overlap in real repositories.
 
-The no-repo-context ablation is useful because it separates two effects:
+[All capacities and ablation (CSV)](../examples/study/cache_sweep.csv) ·
+[Request-level replay (gzip CSV)](../examples/study/replay_results.csv.gz)
 
-- how much reuse comes from a stable prompt layout
-- how much reuse comes from including shared repo context
+### Reproduce
 
-## Why this matters
+From the project environment, download only the pinned tokenizer. No model
+weights or API calls are needed for this panel.
 
-Prefix caching and KV-cache reuse depend on prompts sharing the same beginning tokens.
+```bash
+python -m pip install transformers==4.57.6
+hf download Qwen/Qwen2.5-Coder-1.5B-Instruct \
+  --revision 2e1fd397ee46e1388853d2af2c993145b0f1098a \
+  --local-dir ../qwen --include tokenizer.json tokenizer_config.json
+python -m src.experiment_runner --fixer replay --tokenizer hf:../qwen \
+  --context-profile long --seed 42 --repetitions 32 \
+  --sweep 0 8 32 64 128 192 256 384 512 768 1024 1536 2048
+```
 
-So if coding-agent workloads can be written so repeated parts appear earlier, and similar tasks are scheduled together, the workload should be more friendly to efficient serving systems.
+The local folder label and run ID will differ. Use token digests to compare
+requests. The separate no-repository arm averages only 154 tokens. Comparing
+its hit fraction with the long arms alone would ignore that length change.
 
-This does not prove a serving-system speedup by itself. It shows that the workload can be made structurally more cache-friendly, and that the same experiment path can now run with a real model backend.
+## 2 · Real KV reuse on CPU
 
-## Repair quality
+[Paired raw measurements (CSV)](../examples/study/cpu_prefill.csv) ·
+[Exact protocol, pinned weights and commands](cpu_prefill.md)
 
-The default rule baseline currently fixes 6/12 tasks.
+SmolLM2-135M-Instruct processed short prompts (153–288 tokens) in float32
+on a shared Linux x86-64 VM reporting an Intel Xeon Platinum 8573C, with
+a two-CPU quota, two PyTorch threads, Python 3.12.14, PyTorch 2.8.0+cpu and
+Transformers 4.57.6. Each condition ran four times with alternating arm
+order and cold starts. Each request was evaluated both from scratch and
+by retaining the immediately previous request's common prefix.
 
-This is a better signal than the earlier toy-only run because the newer medium tasks are not all solved by simple rules. The rule baseline is still useful as a cheap reproducible check, but it is no longer pretending to solve the full benchmark.
+| Layout | Schedule | Positions reused per 2,258 | Median full / reuse time | Trial range |
+|---|---|---:|---:|---:|
+| Task first | Mixed | 340 | 1.30× | 1.22–1.44× |
+| Task first | Grouped | 338 | 1.23× | 1.18–1.37× |
+| Shared first | Mixed | 825 | 1.54× | 1.44–1.60× |
+| Shared first | Grouped | 884 | 1.45× | 1.41–1.62× |
 
-The no-fix baseline fixes 0/12 tasks.
+Each ratio compares the sums of full and cached prefill times **within**
+a 12-request trial on identical input IDs. It does not compare the speed of
+two different layouts. All 192 next-token choices matched their full-pass
+counterpart. Maximum absolute logit difference was 0.00003148.
 
-## Model backend sample
+With shared text first, grouping reused 59 more positions but the measured
+ratios overlap. Four trials on a shared CPU cannot resolve a small scheduling
+advantage. There was no decoding, concurrent traffic, server or GPU involved.
+The logits check tests cache correctness within a layout. Repair success
+across layouts remains an open question.
 
-I also ran the model-server backend on the current 12-task set using a hosted model endpoint.
+### Rebuild the figure
 
-This confirms that the --fixer model path is wired up and can produce real repair outputs.
+`python -m src.study_figure` uses the checked-in study CSVs. After running
+both experiments, use your own outputs with the command below.
 
-In the saved model repair sample:
+```bash
+python -m src.study_figure --cpu results/cpu_prefill.csv \
+  --sweep results/replay/cache_sweep.csv --out results/study.png
+```
 
-- all 12 tasks were attempted with model_server
-- the model fixed 11/12 tasks
-- the failed task is a prompt-block deduplication task that requires normalizing whitespace/casing for comparison while preserving the first readable block
-- real model latency was logged
-- prompt size and output size were saved
-- attempt-level traces were written
-
-The sample files are saved separately under examples/:
-
-- sample_model_repair_results.csv
-- sample_model_attempt_results.csv
-- sample_model_repair_traces.jsonl
-
-I am still treating the rule baseline as the default reproducible run because GitHub Actions should not depend on a private API key.
-
-## Model prompt experiment sample
-
-I also ran a full model-based prompt-layout experiment on all 12 current tasks using:
-
-    python -m src.experiment_runner --fixer model --max-tasks 12
-
-This produced a real model-backed experiment CSV with four prompt settings:
-
-- normal prompt layout
-- cache-aware prompt layout
-- grouped cache-aware prompt layout
-- grouped cache-aware prompt layout without repo context
-
-The sample file is saved as:
-
-- examples/sample_model_experiment_results.csv
-
-In this run, all four prompt settings solved 11/12 tasks. The main difference was prefix reuse: normal prompting had very low recent prefix reuse, while cache-aware and grouped layouts had much higher recent prefix reuse.
-
-This is still a small benchmark, but it confirms that the prompt-layout experiment can run through the model-server backend, not only through the rule baseline.
-
-## Current limitations
-
-The task set is still small. It is better than the first toy-only version, but it is not close to SWE-bench-style realism yet.
-
-The saved model runs use one hosted model backend. This is enough to prove that the model path works, but not enough to make a general claim about coding-agent serving performance.
-
-The current prefix-reuse metric is a proxy. The next stronger version should connect this to real serving metrics such as TTFT, total latency, throughput, and cache hit behavior on a local model-serving backend.
-
-## Next result to aim for
-
-The next meaningful result should compare:
-
-- repair pass rate
-- recent prefix reuse
-- model call latency
-- prompt size
-- output size
-- retries or failed attempts
-
-across at least two backend types:
-
-1. hosted model-server backend
-2. local OpenAI-compatible backend, eventually vLLM or SGLang
-
-The longer-term goal is to test whether cache-aware prompt layout and grouped scheduling improve serving-side behavior, not just whether they improve a toy prefix-reuse score.
+The [offline control report](latest_run.md) is separate. Historical model
+comparisons through `1a74354` are invalid because the backend replaced the
+measured prompt. See the [correction](../examples/README.md).
